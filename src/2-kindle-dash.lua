@@ -220,7 +220,7 @@ local function patch(Trmnl)
         end
     end
 
-    -- a part of the picture that changes by itself, such as the timer: ask the server for it when it is due
+    -- a part of the picture that changes by itself: ask the server for it when it is due
     function Trmnl:dashLive(info)
         local Screen, Blitbuffer = require("device").screen, require("ffi/blitbuffer")
         local widget, now, misses = self.image_widget, nil, 0

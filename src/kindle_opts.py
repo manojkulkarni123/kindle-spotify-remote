@@ -125,6 +125,25 @@ def spin_info():
             "ms": SPEEDS[s.S["spin"]], "sw": s.LH, "sh": s.LW}
 
 
+_sidebar = s.Canvas._sidebar
+
+
+def sidebar(self):
+    """With a single screen, a small tab instead of one black bar down the whole side."""
+    nav = [n for n in s.CFG["screens"] if n in s.LABELS]
+    if len(nav) != 1:
+        return _sidebar(self)
+    d, f, col = self.d, s.F(15, "SemiBold"), 255 if nav[0] == self.active else 0
+    d.line((s.SB, 0, s.SB, s.LH), fill=0, width=3)
+    d.rectangle((0, 0, s.SB - 2, 99), fill=255 - col)
+    s.icon(d, nav[0], s.SB / 2, 36, col)
+    d.text(((s.SB - d.textlength(s.LABELS[nav[0]], font=f)) / 2, 62), s.LABELS[nav[0]], font=f, fill=col)
+    self.zone((0, 0, s.SB, s.LH), a="show", screen=nav[0])
+
+
+s.Canvas._sidebar = sidebar
+
+
 def to_kindle(box, size, angle):
     """Where a part of the 800x600 picture ends up on the Kindle's upright screen."""
     z = {"x": box[0] / s.LW, "y": box[1] / s.LH, "w": size[0] / s.LW, "h": size[1] / s.LH}

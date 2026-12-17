@@ -1,4 +1,4 @@
-"""Spotify remote, focus timer and dashboard for a jailbroken Kindle. Run it on a computer on the same Wi-Fi.
+"""Spotify remote for a jailbroken Kindle. Run it on a computer on the same Wi-Fi.
 
   python kindle.py install     set everything up on the Kindle
   python kindle.py login       log in to Spotify (again every 6 months)
@@ -9,7 +9,7 @@
 
 To change the code:
   python kindle.py pull              copy it to the folder kindle-code
-  python kindle.py preview focus     draw one screen here (needs: python -m pip install pillow)
+  python kindle.py preview music     draw one screen here (needs: python -m pip install pillow)
   python kindle.py push              test the files you changed on the Kindle, and keep them only if they work
 
 Needs Python 3.8 or newer and ssh. On the Kindle, start KOReader > Network > SSH server first.
@@ -236,7 +236,7 @@ def install_all():
     except ValueError:
         cfg = {}
     cfg = {"port": 8787, "device_key": secrets.token_urlsafe(16), "studio_token": secrets.token_urlsafe(9),
-           "screens": ["music", "today", "calendar", "habits", "weather"], **cfg}
+           "screens": ["music"], **cfg}
     items = {**base, "server/server.py": server.replace(MAIN, FILES["music.py"] + "\n\n" + MAIN).encode(),
              "server/config.json": json.dumps(cfg, indent=2).encode(), **ours()}
     if ssh(ip, f"[ -f {K}/py/.done ]")[0]:
@@ -363,7 +363,7 @@ def pull():
 def preview():
     name = sys.argv[2] if len(sys.argv) > 2 else ""
     if not re.fullmatch(r"\w+", name):
-        sys.exit("Say which screen, for example: python kindle.py preview focus")
+        sys.exit("Say which screen, for example: python kindle.py preview music")
     if not os.path.exists(os.path.join(CODE, "screens.py")):
         sys.exit("Run this first: python kindle.py pull")
     if subprocess.run([sys.executable, "-c", "import PIL"], capture_output=True).returncode:

@@ -3,7 +3,7 @@ Run it after changing anything here: python src/build.py"""
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KINDLE_FILES = ("music.py", "kindle_opts.py", "screens.py", "screen_focus.py", "run.py", "dash.sh", "2-kindle-dash.lua")
+KINDLE_FILES = ("music.py", "kindle_opts.py", "screens.py", "run.py", "dash.sh", "2-kindle-dash.lua")
 MARK = "FILES = {}  # build.py puts the files from src/ in here\n"
 
 
