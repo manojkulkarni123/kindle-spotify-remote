@@ -1,6 +1,6 @@
 # How it works
 
-You don't need any of this to use the remote. It's for people who want to change it, or are curious.
+You don't need any of this to use the dashboard. It's for people who want to change it, or are curious.
 
 ## The big picture
 
@@ -17,10 +17,10 @@ flowchart TB
         KO -- "HTTP on 127.0.0.1" --> Server
         Server -- "PNG and tap areas" --> KO
     end
-    Server <-- "Wi-Fi" --> Net["Spotify"]
+    Server <-- "Wi-Fi" --> Net["Spotify, weather, calendars"]
 ```
 
-- **[KOReader](https://github.com/koreader/koreader)** owns the screen and touch. It knows nothing about songs.
+- **[KOReader](https://github.com/koreader/koreader)** owns the screen and touch. It knows nothing about songs or timers.
 - **The server** knows everything else, but can't touch the screen. It draws each screen as one picture.
 
 They talk over HTTP at `127.0.0.1`, an address that means "this same device". Nothing leaves the Kindle, so the dashboard opens even with Wi-Fi off.
@@ -29,31 +29,36 @@ They talk over HTTP at `127.0.0.1`, an address that means "this same device". No
 
 ## What happens when you tap
 
-You tap **Pause**:
+You tap **Start** on the focus timer:
 
 ```mermaid
 sequenceDiagram
     participant You
     participant KO as KOReader (Lua)
     participant S as Server (Python)
-    participant Sp as Spotify
     You->>KO: tap
     Note over KO: find the rectangle under the finger
-    KO->>S: /kindle/act?a=music&v=toggle
-    S->>Sp: pause
+    KO->>S: /kindle/act?a=focus&v=toggle
+    Note over S: end = now + 25 min, save the state
     KO->>S: /api/display
     Note over S: draw the whole screen again
-    S-->>KO: picture address and tap areas
+    S-->>KO: picture address, tap areas, next change
     KO->>S: get the picture
     KO->>You: show it
+    loop about every 25 seconds
+        KO->>S: /kindle/live
+        S-->>KO: pixels of the ring, seconds until the next change
+        KO->>You: update only that square
+    end
 ```
 
 | Step | Code |
 | --- | --- |
-| Draw a button and remember its rectangle | `_sp_button` in [`music.py`](../src/music.py) |
-| Tell Spotify | `_sp_action` in [`music.py`](../src/music.py) |
-| Notice changes made on your phone or laptop | `tick` in [`kindle_opts.py`](../src/kindle_opts.py) |
-| Turn the record's label | `displayImage` in [`2-kindle-dash.lua`](../src/2-kindle-dash.lua) |
+| Draw a button and remember its rectangle | `c.chip(...)` in [`screen_focus.py`](../src/screen_focus.py) |
+| Pass the tap to the right screen | `do_action` in [`screens.py`](../src/screens.py) |
+| Change the timer | `action` in [`screen_focus.py`](../src/screen_focus.py) |
+| Tell KOReader which part will change | `send` in [`kindle_opts.py`](../src/kindle_opts.py) |
+| Update one square on a schedule | `dashLive` in [`2-kindle-dash.lua`](../src/2-kindle-dash.lua) |
 
 ## Why it is built like this
 
@@ -78,13 +83,25 @@ The flash isn't required, though. The screen can update one rectangle in a chose
 | Mode | Greys | Speed | Used for |
 | --- | --- | --- | --- |
 | A2 | No, pure black and white | Fastest | The spinning label |
-| UI | Yes | Slower | Clearing the ghosts A2 leaves |
+| UI | Yes | Slower | The timer ring, and clearing ghosts |
 
 ### The record: do the slow work once
 
 Turning a picture several times a second is too much for this chip. So the server draws the label at 24 angles **once per song** and saves them as raw pixels, about 650 KB. KOReader then only copies the next 164 x 164 square to the screen.
 
 A2 has no greys, so the cover is **dithered**: grey becomes a pattern of black and white dots. Every 10 turns, one UI update wipes the ghosts.
+
+### The timer: draw only when something changes
+
+The timer doesn't count down. It stores **the moment it ends**, and works out the rest when needed:
+
+```python
+left = end - time.time()
+```
+
+A counter would drift, and would be lost when the server stops. An end time is still right after you open a book and come back. While paused there is no end time, so it stores the seconds left instead.
+
+The server also works out when the ring or the number will next look different. KOReader waits exactly that long. A 25-minute session takes 89 small updates instead of 1,500.
 
 ## When things run
 
@@ -112,12 +129,13 @@ stateDiagram-v2
 | --- | --- | --- |
 | [`laptop_tool.py`](../src/laptop_tool.py) | Computer | `kindle.py` without the packed files |
 | [`music.py`](../src/music.py) | Kindle | The Music screen and the Spotify calls |
+| [`screen_focus.py`](../src/screen_focus.py) | Kindle | The focus timer, and a full example of a screen |
 | [`screens.py`](../src/screens.py) | Kindle | Turns any `screen_<name>.py` into a screen |
 | [`kindle_opts.py`](../src/kindle_opts.py) | Kindle | Adapts the server to the Kindle: timings, the spinning record, the studio |
 | [`2-kindle-dash.lua`](../src/2-kindle-dash.lua) | Kindle | KOReader's side: starts and stops the server, moves parts of the screen |
 | [`dash.sh`](../src/dash.sh), [`run.py`](../src/run.py) | Kindle | Start, stop and test the server |
 
-New here? Read `music.py` first, then `kindle_opts.py`, then the Lua file.
+New here? Read `screen_focus.py`, then `screens.py`, then `dashLive` in the Lua file.
 
 ## Make your own screen
 
