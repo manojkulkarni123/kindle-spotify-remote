@@ -6,7 +6,8 @@ A screen file needs draw(). Everything else is optional:
   icon(d, cx, cy, col)   draws its sidebar icon, about 24 pixels wide (default: its first letter)
   refresh()      fetches data. Runs in the background when the dashboard opens, then every 30 minutes
   action(q)      handles taps on zones made with a="<name>". q holds the zone's other values
-  live()         lets one part change by itself: {"box": (x, y), "im": its new picture, "next": seconds to the next change}"""
+  live()         lets one part change by itself: {"box": (x, y), "im": its new picture, "next": seconds to the next change}.
+                 screen_focus.py uses it"""
 import glob, importlib, os, sys, traceback
 
 MODS, ERRORS = {}, {}

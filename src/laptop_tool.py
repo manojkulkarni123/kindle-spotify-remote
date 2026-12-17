@@ -1,4 +1,4 @@
-"""Spotify remote for a jailbroken Kindle. Run it on a computer on the same Wi-Fi.
+"""A desk dashboard for a jailbroken Kindle: Spotify, a focus timer, tasks, calendar, habits and weather. Run it on a computer on the same Wi-Fi.
 
   python kindle.py install     set everything up on the Kindle
   python kindle.py login       log in to Spotify (again every 6 months)
@@ -236,7 +236,7 @@ def install_all():
     except ValueError:
         cfg = {}
     cfg = {"port": 8787, "device_key": secrets.token_urlsafe(16), "studio_token": secrets.token_urlsafe(9),
-           "screens": ["music"], **cfg}
+           "screens": ["today", "calendar", "habits", "days", "weather", "music", "focus"], **cfg}
     items = {**base, "server/server.py": server.replace(MAIN, FILES["music.py"] + "\n\n" + MAIN).encode(),
              "server/config.json": json.dumps(cfg, indent=2).encode(), **ours()}
     if ssh(ip, f"[ -f {K}/py/.done ]")[0]:
@@ -264,7 +264,7 @@ def install_all():
             print(f"{e}\nEverything else is installed. Try again later with: python kindle.py login")
     else:
         print("Spotify is not connected yet. Run: python kindle.py login --client-id <id>")
-    print("\nOn the Kindle:\n  - KOReader > Exit > Restart KOReader. The dashboard opens by itself.")
+    print("\nOn the Kindle:\n  - KOReader > Exit > Restart KOReader. The dashboard opens by itself.\n  - Then run this to set your city, calendar and habits: python kindle.py studio")
     if paired:
         print("  - Network > SSH server: switch back to 'Login with key only'. Don't skip this.")
 
