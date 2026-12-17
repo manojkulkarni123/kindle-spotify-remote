@@ -1,27 +1,461 @@
-"""Run your Kindle dashboard from a laptop. Needs only Python, and the Kindle on the same Wi-Fi with KOReader's SSH server on.
+"""Spotify remote, focus timer and dashboard for a jailbroken Kindle. Run it on a computer on the same Wi-Fi.
 
-  python kindle.py setup     let this laptop log in to the Kindle (once)
-  python kindle.py studio    open the studio in this laptop's browser
-  python kindle.py update    install this script's version of the server on the Kindle
-  python kindle.py pull      copy the dashboard's code to the folder kindle-code, to edit it here
-  python kindle.py preview focus    draw one screen on this laptop and open the picture (needs: pip install pillow)
-  python kindle.py push      test the files you changed on the Kindle, and keep them only if they work
-  python kindle.py login     log in to Spotify again (every 6 months)
-  python kindle.py log       show the server's messages
+  python kindle.py install     set everything up on the Kindle
+  python kindle.py login       log in to Spotify (again every 6 months)
+  python kindle.py studio      choose screens and settings in the browser
+  python kindle.py update      install this file's version on the Kindle
+  python kindle.py log         show the server's messages
+  python kindle.py uninstall   remove everything it added
 
-The Kindle is found by itself. If that fails, add its address: python kindle.py studio --ip 192.168.1.50"""
-import base64, concurrent.futures, hashlib, io, json, os, re, secrets, socket, subprocess, sys, tarfile, time
-import urllib.error, urllib.parse, urllib.request, webbrowser
+To change the code:
+  python kindle.py pull              copy it to the folder kindle-code
+  python kindle.py preview focus     draw one screen here (needs: python -m pip install pillow)
+  python kindle.py push              test the files you changed on the Kindle, and keep them only if they work
+
+Needs Python 3.8 or newer and ssh. On the Kindle, start KOReader > Network > SSH server first.
+Options: --ip 192.168.1.50 if the Kindle isn't found, --client-id <id> for Spotify, --yes to skip questions."""
+import base64, concurrent.futures, hashlib, io, json, os, re, secrets, shutil, socket, stat, subprocess, sys, tarfile, tempfile, time
+import urllib.error, urllib.parse, urllib.request, webbrowser, zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 K, KO = "/mnt/us/kindle-dash", "/mnt/us/koreader"
+PLUGIN = KO + "/plugins/trmnl.koplugin"
 PATCH, KEYS = KO + "/patches/2-kindle-dash.lua", KO + "/settings/SSH/authorized_keys"
 REMEMBER = os.path.join(os.path.expanduser("~"), ".kindle-dash.json")
 CODE = os.path.join(os.getcwd(), "kindle-code")
 REDIRECT = "http://127.0.0.1:8888/callback"
 SCOPES = "user-read-playback-state user-modify-playback-state user-read-currently-playing"
 
+# The dashboard this is built on, at one fixed version. Each file is checked against its fingerprint.
+BASE = "https://raw.githubusercontent.com/kairothq/kindle-trmnl/e9cba26f56777482cf0404d6d9e553478c7e5291/"
+BASE_FILES = {
+    "catalog/larapaper_recipes.json": "8963165c0315f49944499d604008aeb1d82d767e812f07c7f066728cb3ff3fe7",
+    "catalog/trmnl_plugins.json": "7174ecba4d6ad2b0001065487906a233e6a7da267f8ff00168b70c7aefb285d1",
+    "kindle/trmnl.koplugin/LICENSE": "b0072c65e49d76b9ac6b64f080360dea1610db67cac5131884d83d001641771d",
+    "kindle/trmnl.koplugin/_meta.lua": "ad26c091fb4fd5c2ba2e88f00b414a790b0f70bdea2199c7e2a7574d2e6ca331",
+    "kindle/trmnl.koplugin/apikey.txt": "8a812e2fa82bb3579562c2a69285e43cd4bab7d17da99075337d72d8e5021736",
+    "kindle/trmnl.koplugin/main.lua": "a944db84638ebe2aa1f6d6c6818a6e1a4613a12ab7260818f19b0f922cdbeb87",
+    "server/fonts/IBMPlexMono-Bold.ttf": "ac27abd6450a64dd94467580a02fe6235156d5b92f2926ebbc8e7489df64e0be",
+    "server/fonts/IBMPlexSans.ttf": "3b031aa4216174205bd8471f88a49b91f093169e9e87bd5262242bc5967fe2e3",
+    "server/fonts/OFL.txt": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da",
+    "server/server.py": "3702e25339bccddff8620707d27aa125dd22f418210a523eae1c8df939ce2fd4",
+    "server/studio.html": "045d66064f6985999adb524aefe2e350ffe838cdd11fd5712008d153e1afee16",
+}
+# Python and Pillow for the Kindle. Only dist/bin and dist/lib are used, not the plugin around them.
+PYTHON_ZIP = "https://github.com/kaikozlov/kindle.koplugin/releases/download/v0.0.11/kindle-koplugin-armv7.zip"
+PYTHON_SHA = "fbbda29e0d46a54ab9d3d8ddf9b606f02341ef789f45bd3463bcda05d853b330"
+
 FILES = {
+    'music.py': r'''# >>> nowplaying: the Music screen. kindle.py adds this to the end of kindle-trmnl's server.py
+import urllib.error
+LABELS["music"] = "Music"
+SP_AUTH = os.path.join(HERE, "spotify.json")
+_sp = {"at": 0, "t": None, "msg": None, "access": None, "exp": 0, "for": None, "wait": 0, "art_for": None, "art": None, "heard": 0}
+_sp_lock = threading.RLock()
+_sp_relogin = "Spotify login expired. On your computer run: python kindle.py login"
+
+
+class SpotifyError(Exception):
+    """The message is safe to show on screen."""
+
+
+def _sp_token():
+    auth = load_json(SP_AUTH, {})
+    if not auth.get("refresh_token"):
+        raise SpotifyError(_sp_relogin if auth.get("client_id") else "Not logged in. On your computer run: python kindle.py login")
+    if _sp["access"] and _sp["for"] == auth.get("login_at") and time.time() < _sp["exp"] - 60:
+        return _sp["access"]
+    body = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": auth["refresh_token"],
+                                   "client_id": auth["client_id"]}).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request("https://accounts.spotify.com/api/token", data=body), timeout=6) as r:
+            tok = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 400 and b"invalid_grant" in e.read():
+            auth.pop("refresh_token")
+            _sp_save(auth)
+            raise SpotifyError(_sp_relogin)
+        raise SpotifyError(f"Spotify login problem (error {e.code}).")
+    if tok.get("refresh_token"):  # Spotify may swap it; the old one then stops working
+        auth["refresh_token"] = tok["refresh_token"]
+        _sp_save(auth)
+    _sp.update(access=tok["access_token"], exp=time.time() + tok.get("expires_in", 3600), **{"for": auth.get("login_at")})
+    return _sp["access"]
+
+
+def _sp_save(auth):
+    tmp = SP_AUTH + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(auth, f)
+    os.replace(tmp, SP_AUTH)
+
+
+def _sp_call(method, path, retry=True):
+    if time.time() < _sp["wait"]:
+        raise SpotifyError("Spotify asked us to slow down. Trying again soon.")
+    req = urllib.request.Request("https://api.spotify.com/v1" + path, method=method, data=None if method == "GET" else b"",
+                                 headers={"Authorization": "Bearer " + _sp_token()})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as r:
+            raw = r.read()
+            return json.loads(raw) if r.status == 200 and raw.strip().startswith(b"{") else None
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        if e.code == 401 and retry:
+            _sp["access"] = None
+            return _sp_call(method, path, retry=False)
+        if e.code == 429:
+            after = str(e.headers.get("Retry-After") or "")
+            pause = int(after) if after.isdigit() else 60
+            _sp["wait"] = time.time() + (max(pause, 900) if "QUOTA_EXCEEDED" in body else max(pause, 30))
+            raise SpotifyError("Spotify asked us to slow down. Trying again soon.")
+        if e.code == 404:
+            raise SpotifyError("Open Spotify on your phone or laptop first.")
+        if e.code == 403:
+            raise SpotifyError("Spotify needs Premium for this." if "PREMIUM" in body.upper() else "Spotify can't do that right now.")
+        raise SpotifyError(f"Spotify error {e.code}.")
+
+
+def _sp_fetch(force=False):
+    with _sp_lock:
+        if not force and time.time() - _sp["at"] < 4:
+            return
+        _sp["at"] = time.time()
+        try:
+            r = _sp_call("GET", "/me/player?additional_types=track,episode")
+            _sp["msg"] = None
+        except SpotifyError as e:
+            _sp["msg"] = str(e)
+            if _sp["t"]:
+                _sp["t"]["playing"] = False
+            return
+        except Exception as e:
+            _sp["msg"] = "Can't reach Spotify. Check the Wi-Fi."
+            print("spotify failed:", type(e).__name__, flush=True)
+            return
+        it = (r or {}).get("item")
+        if not it:  # nothing open, or an ad: keep showing the last song
+            _sp["t"] = {**(_sp["t"] or S.get("sp_last") or {}), "playing": False, "vol": None} if (_sp["t"] or S.get("sp_last")) else None
+        else:
+            show = it.get("show") or {}
+            alb = it.get("album") or {}
+            dev = r.get("device") or {}
+            imgs = alb.get("images") or it.get("images") or show.get("images") or []
+            _sp["t"] = {"id": it.get("id") or it.get("uri") or it.get("name", ""), "title": it.get("name", ""),
+                        "artist": ", ".join(a.get("name", "") for a in it.get("artists") or []) or show.get("name", ""),
+                        "album": alb.get("name", ""), "playing": bool(r.get("is_playing")), "pos": r.get("progress_ms") or 0,
+                        "dur": it.get("duration_ms") or 0, "got": time.time(), "img": imgs[0].get("url") if imgs else "",
+                        "vol": dev.get("volume_percent") if dev.get("supports_volume", True) else None, "dev": dev.get("name", "")}
+            S["sp_last"] = _sp["t"]
+            if _sp["t"]["playing"]:
+                _sp["heard"] = time.time()
+        t = _sp["t"]
+        if t and t.get("img") != _sp["art_for"]:
+            _sp.update(art_for=t.get("img"), art=None)
+            if t.get("img"):
+                try:
+                    with urllib.request.urlopen(t["img"], timeout=6) as f:
+                        im = Image.open(io.BytesIO(f.read())).convert("L")
+                    _sp["art"] = ImageOps.autocontrast(ImageOps.fit(im, (164, 164), Image.LANCZOS), cutoff=1)
+                except Exception as e:
+                    _sp["art_for"] = None  # try again next time
+                    print("cover failed:", type(e).__name__, flush=True)
+
+
+def _sp_pos(t):
+    return min(t.get("dur", 0), t.get("pos", 0) + (int((time.time() - t.get("got", 0)) * 1000) if t.get("playing") else 0))
+
+
+def _sp_action(v):
+    """Runs a tap with as few Spotify calls as possible. Problems are shown on the screen itself."""
+    with _sp_lock:
+        t = _sp["t"]
+        if v == "refresh" or not t:
+            return _sp_fetch(force=True)
+        try:
+            if v == "toggle":  # do what the button on screen said, then show it straight away
+                want = not t.get("playing")
+                _sp_call("PUT", "/me/player/" + ("play" if want else "pause"))
+                t.update(pos=_sp_pos(t), got=time.time(), playing=want)
+                _sp.update(at=time.time(), msg=None, heard=time.time())
+            elif v in ("up", "down"):
+                if t.get("vol") is None:
+                    raise SpotifyError("This device's volume can't be changed from here.")
+                vol = max(0, min(100, t["vol"] + (10 if v == "up" else -10)))
+                _sp_call("PUT", f"/me/player/volume?volume_percent={vol}")
+                t["vol"] = vol
+                _sp.update(at=time.time(), msg=None)
+            else:
+                old = (t.get("id"), _sp_pos(t))
+                _sp_call("POST", "/me/player/" + v)
+                for _ in range(3):  # usually ready on the first look
+                    time.sleep(.35)
+                    _sp_fetch(force=True)
+                    if _sp["msg"] or _sp["t"].get("id") != old[0] or _sp_pos(_sp["t"]) < old[1]:
+                        break
+        except SpotifyError as e:
+            msg = str(e)
+            if v == "toggle" and "right now" in msg:  # it was already changed on the phone: just catch up
+                return _sp_fetch(force=True)
+            _sp_fetch(force=True)
+            _sp["msg"] = msg
+        except Exception as e:
+            _sp["msg"] = "Can't reach Spotify. Check the Wi-Fi."
+            print("spotify tap failed:", type(e).__name__, flush=True)
+
+
+_disc = {}
+
+
+def _sp_record(im, x, y, s, t):
+    """A record with the cover as its label. The label turns at 33 rpm; the arm moves inward as the song plays."""
+    import math
+    k = 3
+    if s not in _disc:  # the black part never changes, so it is drawn once
+        big = Image.new("L", (s * k, s * k), 255)
+        bd, c = ImageDraw.Draw(big), s * k / 2
+        bd.ellipse((0, 0, s * k - 1, s * k - 1), fill=0)
+        for f in (.95, .90, .85, .80, .75, .70, .65, .60, .55):
+            r = c * f
+            bd.ellipse((c - r, c - r, c + r, c + r), outline=85, width=k)
+        for a0 in (28, 208):  # light catching the grooves
+            for f in range(54, 96, 2):
+                r = c * f / 100
+                bd.arc((c - r, c - r, c + r, c + r), a0, a0 + 24, fill=120, width=k)
+        mask = Image.new("L", (s * k, s * k), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, s * k - 1, s * k - 1), fill=255)
+        lm = Image.new("L", (164 * k, 164 * k), 0)
+        ImageDraw.Draw(lm).ellipse((0, 0, 164 * k - 1, 164 * k - 1), fill=255)
+        _disc[s] = (big.resize((s, s), Image.LANCZOS), mask.resize((s, s), Image.LANCZOS), lm.resize((164, 164), Image.LANCZOS))
+    disc, mask, lmask = _disc[s]
+    im.paste(disc, (x, y), mask)
+    pos = _sp_pos(t)
+    label = _sp["art"]
+    if not label:
+        label = Image.new("L", (164, 164), 225)
+        ld = ImageDraw.Draw(label)
+        ld.rectangle((30, 34, 134, 40), fill=60)
+        ld.rectangle((50, 48, 114, 52), fill=130)
+    cx, cy = x + s // 2, y + s // 2
+    im.paste(label, (cx - 82, cy - 82), lmask)
+    d = ImageDraw.Draw(im)
+    d.ellipse((cx - 6, cy - 6, cx + 6, cy + 6), fill=255, outline=0, width=2)
+    # tonearm: pivot outside the record, needle on the groove for this point of the song
+    R, px, py = s / 2, x + s + 14, y + 34
+    if t.get("playing"):
+        frac = .4
+        r, dist = R * (.95 - .38 * min(1, frac)), math.hypot(px - cx, py - cy)
+        arm = R * 1.18
+        base = math.atan2(cy - py, cx - px)
+        off = math.acos(max(-1, min(1, (arm ** 2 + dist ** 2 - r ** 2) / (2 * arm * dist))))
+        ang = base - off
+    else:
+        arm, ang = R * 1.18, math.radians(92)
+    nx, ny = px + arm * math.cos(ang), py + arm * math.sin(ang)
+    w, h = s + 60, s + 40
+    for width, col in ((13, 255), (7, 0)):  # white edge keeps it visible over the black
+        m = Image.new("L", (w * 2, h * 2), 0)
+        md = ImageDraw.Draw(m)
+        P = lambda a, b: ((a - x) * 2, (b - y + 10) * 2)
+        md.line((P(px, py), P(nx, ny)), fill=255, width=width * 2)
+        hx, hy = nx - 26 * math.cos(ang), ny - 26 * math.sin(ang)
+        md.line((P(hx, hy), P(nx, ny)), fill=255, width=(width + 9) * 2)
+        q, e = P(px, py), (width + 12)
+        md.ellipse((q[0] - e * 1.4, q[1] - e * 1.4, q[0] + e * 1.4, q[1] + e * 1.4), fill=255)
+        im.paste(col, (x, y - 10), m.resize((w, h), Image.LANCZOS))
+
+
+def _sp_button(c, box, kind):
+    d = c.d
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    main = kind in ("play", "pause")
+    d.rounded_rectangle(box, radius=16, outline=0, width=2, fill=0 if main else 255)
+    col = 255 if main else 0
+    if kind == "play":
+        d.polygon([(cx - 13, cy - 20), (cx - 13, cy + 20), (cx + 21, cy)], fill=col)
+    elif kind == "pause":
+        d.rectangle((cx - 15, cy - 19, cx - 5, cy + 19), fill=col)
+        d.rectangle((cx + 5, cy - 19, cx + 15, cy + 19), fill=col)
+    elif kind in ("next", "previous"):
+        m = 1 if kind == "next" else -1
+        d.polygon([(cx - 15 * m, cy - 16), (cx - 15 * m, cy + 16), (cx + 10 * m, cy)], fill=col)
+        d.rectangle((min(cx + 10 * m, cx + 15 * m), cy - 16, max(cx + 10 * m, cx + 15 * m), cy + 16), fill=col)
+    else:
+        d.polygon([(cx - 30, cy - 6), (cx - 22, cy - 6), (cx - 12, cy - 15), (cx - 12, cy + 15), (cx - 22, cy + 6), (cx - 30, cy + 6)], fill=col)
+        d.rectangle((cx + 4, cy - 2, cx + 26, cy + 2), fill=col)
+        if kind == "up":
+            d.rectangle((cx + 13, cy - 11, cx + 17, cy + 11), fill=col)
+    c.zone(box, a="music", v="toggle" if main else kind)
+
+
+def draw_music():
+    _sp_fetch()
+    t = _sp["t"]
+    playing = bool(t and t.get("playing"))
+    c = Canvas("music", "Now playing" if playing else ("Paused" if t else "Music"))
+    d = c.d
+    if not t:
+        for k, ln in enumerate(wrap(d, _sp["msg"] or "Start a song in Spotify, then tap here.", F(22, "Medium"), CR - CX)):
+            d.text((CX, 110 + k * 30), ln, font=F(22, "Medium"), fill=0)
+        c.zone((CX, HEAD, CR, LH), a="music", v="refresh")
+        return c.finish()
+    ax, ay, s = CX + 2, HEAD + 30, 350
+    _sp_record(c.im, ax, ay, s, t)
+    tx = ax + s + 58
+    size = 34 if len(t["title"]) < 18 else 26
+    y = ay + 4
+    for ln in wrap(d, t["title"], F(size, "Bold"), CR - tx, 5):
+        d.text((tx, y), ln, font=F(size, "Bold"), fill=0)
+        y += int(size * 1.2)
+    y += 10
+    for ln in wrap(d, t["artist"], F(20, "SemiBold"), CR - tx, 3):
+        d.text((tx, y), ln, font=F(20, "SemiBold"), fill=0)
+        y += 25
+    if t.get("album") and t["album"] != t["title"]:
+        y += 5
+        for ln in wrap(d, t["album"], F(16), CR - tx, 2):
+            d.text((tx, y), ln, font=F(16), fill=MID)
+            y += 20
+    weight = "SemiBold" if _sp["msg"] else "Regular"
+    foot = _sp["msg"] or ("On " + t["dev"] if t.get("dev") else "")
+    flines = wrap(d, foot, F(15, weight), CR - tx, 3) if foot else []
+    for k, ln in enumerate(flines):
+        d.text((tx, ay + s - 20 * (len(flines) - k)), ln, font=F(15, weight), fill=0 if _sp["msg"] else MID)
+    kinds = ["previous", "pause" if playing else "play", "next"]
+    if t.get("vol") is not None:
+        kinds = ["down"] + kinds + ["up"]
+    bw = (CR - ax - 12 * (len(kinds) - 1)) / len(kinds)
+    for i, k in enumerate(kinds):
+        x0 = int(ax + i * (bw + 12))
+        _sp_button(c, (x0, 472, int(x0 + bw), 572), k)
+    c.zone((CX, HEAD, CR, 466), a="music", v="refresh")
+    return c.finish()
+
+
+DRAW["music"] = draw_music
+_np_icon, _np_refresh, _np_action = icon, refresh_seconds, do_action
+
+
+def icon(d, key, cx, cy, col):
+    if key != "music":
+        return _np_icon(d, key, cx, cy, col)
+    d.ellipse((cx - 11, cy + 4, cx - 2, cy + 12), fill=col)
+    d.ellipse((cx + 3, cy + 1, cx + 12, cy + 9), fill=col)
+    d.line((cx - 3, cy + 8, cx - 3, cy - 10), fill=col, width=3)
+    d.line((cx + 11, cy + 5, cx + 11, cy - 13), fill=col, width=3)
+    d.line((cx - 3, cy - 9, cx + 11, cy - 12), fill=col, width=5)
+
+
+def refresh_seconds():
+    """While Music is on screen: when the song is due to end. _np_watch nudges the Kindle for everything else."""
+    base = _np_refresh()
+    if S.get("last_screen") != "music" or not _sp["t"]:
+        return base
+    if time.time() < _sp["wait"]:
+        return max(60, int(_sp["wait"] - time.time()))
+    if _sp["t"].get("playing"):
+        left = (_sp["t"].get("dur", 0) - _sp_pos(_sp["t"])) / 1000
+        return int(max(3, left + 1))
+    if time.time() - _sp["heard"] < 600:  # paused a moment ago: notice quickly when it starts again
+        return base
+    t, (qs, qe) = now(), CFG.get("quiet_hours", [23, 7])
+    return base if t.hour >= qs or t.hour < qe else base
+
+
+def do_action(q):
+    if q.get("a") != "music":
+        return _np_action(q)
+    if q.get("v") not in ("toggle", "next", "previous", "up", "down", "refresh"):
+        return False
+    _sp_action(q["v"])
+    with LOCK:
+        S["pin"] = "music"
+    save()
+    return True
+
+
+# ---- nudges: this device watches Spotify, and the Kindle only redraws when something really changed
+_np_get = Handler.do_GET
+_np_push = {"shown": None, "tried": None, "n": 0, "at": 0, "why": None, "busy": 0}
+
+
+def _np_sig():
+    t = _sp["t"]
+    return (t.get("id"), bool(t.get("playing"))) if t else None
+
+
+def _np_do_get(self):
+    if self.headers.get("access-token") == CFG["device_key"]:
+        _np_push["busy"] = time.time()  # the Kindle is already updating, so it needs no nudge
+    _np_get(self)
+    if self.path.split("?")[0] == "/api/display" and self.headers.get("access-token") == CFG["device_key"]:
+        if S.get("kindle_ip") != self.client_address[0]:  # follows the Kindle when the hotspot changes its address
+            S["kindle_ip"] = self.client_address[0]
+            save()
+        if S.get("last_screen") == "music":
+            _np_push.update(shown=_np_sig(), n=0)
+
+
+Handler.do_GET = _np_do_get
+
+
+def _np_kindle(path):
+    with urllib.request.urlopen(f"http://{S['kindle_ip']}:8080/koreader/" + path, timeout=4) as r:
+        return r.read().decode("utf-8", "replace").strip()
+
+
+def _np_nudge():
+    """Asks KOReader to fetch, but only while the dashboard is open, so it never jumps over a book."""
+    try:
+        if _np_kindle("ui/trmnl/auto_refresh_enabled") != "true":
+            why = "dashboard is closed on the Kindle"
+        else:
+            _np_kindle("broadcast/TrmnlFetch")
+            why = "sent"
+    except Exception as e:
+        why = f"Kindle not reachable ({type(e).__name__}): is KOReader's HTTP inspector on?"
+    if why != _np_push["why"]:
+        print("nudge:", why, flush=True)
+    _np_push["why"] = why
+    return why == "sent"
+
+
+def _np_tick():
+    """One look at Spotify. Returns the seconds until the next one."""
+    if S.get("last_screen") != "music" or not S.get("kindle_ip") or S.get("static"):
+        return 10
+    if time.time() < _sp["wait"]:
+        return 30
+    if time.time() - _np_push["busy"] < 4:
+        return 3
+    _sp_fetch()
+    sig, p = _np_sig(), _np_push
+    if sig and not _sp["msg"] and sig != p["shown"]:
+        if sig != p["tried"]:
+            p.update(tried=sig, n=0, at=0)
+        if p["n"] < 3 and time.time() - p["at"] > 20:  # a few tries per change, never a stream of them
+            p.update(n=p["n"] + 1, at=time.time())
+            _np_nudge()
+    if _sp["t"] and _sp["t"].get("playing"):
+        return 8
+    return 10 if time.time() - _sp["heard"] < 600 else 30
+
+
+def _np_watch():
+    time.sleep(5)
+    while True:
+        try:
+            wait = _np_tick()
+        except Exception as e:
+            print("watch failed:", type(e).__name__, flush=True)
+            wait = 30
+        time.sleep(wait)
+
+
+if __name__ == "__main__" and "--print-keys" not in sys.argv:
+    threading.Thread(target=_np_watch, daemon=True).start()
+# <<< nowplaying
+''',
     'kindle_opts.py': r'''"""Runs the dashboard server on the Kindle itself, tuned for a slow chip, little memory and a battery."""
 import gc, http.client, json, os, sys, threading, time
 
@@ -1116,6 +1550,16 @@ userpatch.registerPatchPluginFunc("trmnl", function(plugin)
 end)
 ''',
 }
+MAIN = 'if __name__ == "__main__":'
+
+
+def say(q):
+    """Ask a yes/no question. --yes answers it."""
+    return "--yes" in sys.argv or input(q + " Type yes to go on: ").strip().lower() == "yes"
+
+
+def option(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv[:-1] else ""
 
 
 def args(ip, *more):
@@ -1123,7 +1567,7 @@ def args(ip, *more):
             "-o", "ConnectTimeout=8", *more, "root@" + ip]
 
 
-def ssh(ip, cmd, data=None, timeout=300):
+def ssh(ip, cmd, data=None, timeout=900):
     r = subprocess.run([*args(ip, "-o", "BatchMode=yes"), cmd], input=data if data is not None else b"", capture_output=True, timeout=timeout)
     return r.returncode, r.stdout, r.stderr.decode(errors="replace").strip()
 
@@ -1145,8 +1589,8 @@ def port_open(ip, timeout=.8):
 
 def find():
     """The address given with --ip, else the last one that worked, else whatever answers on this Wi-Fi."""
-    if "--ip" in sys.argv[:-1]:
-        return sys.argv[sys.argv.index("--ip") + 1]
+    if option("--ip"):
+        return option("--ip")
     try:
         last = json.load(open(REMEMBER))["ip"]
         if port_open(last, 2):
@@ -1159,7 +1603,7 @@ def find():
         c.connect(("8.8.8.8", 80))
         base = c.getsockname()[0].rsplit(".", 1)[0]
     except OSError:
-        sys.exit("This laptop isn't on Wi-Fi.")
+        sys.exit("This computer isn't on Wi-Fi.")
     finally:
         c.close()
     with concurrent.futures.ThreadPoolExecutor(64) as ex:
@@ -1175,16 +1619,43 @@ def connect(need_server=True):
     ip = find()
     code, _, err = ssh(ip, "echo ok")
     if code:
-        sys.exit("The Kindle doesn't accept this laptop yet. Run: python kindle.py setup" if "denied" in err.lower() else
+        sys.exit("The Kindle doesn't accept this computer yet. Run: python kindle.py install" if "denied" in err.lower() else
                  "Can't log in to " + ip + ". Is the SSH server on in KOReader?\n" + err[:200])
     with open(REMEMBER, "w") as f:
         json.dump({"ip": ip}, f)
     if need_server and ssh(ip, f"[ -f {K}/server/server.py ]")[0]:
-        sys.exit("The server isn't on the Kindle yet. Install it once with kindle_server.py.")
+        sys.exit("The dashboard isn't on the Kindle yet. Run: python kindle.py install")
     return ip
 
 
-def setup():
+STEPS = """
+The Kindle has to let this computer in once. In KOReader > Network > SSH server:
+  1. Stop the server.
+  2. Untick 'Login with key only' and tick 'Login without password'.
+  3. Start it again.
+(If that's already done and it still fails: an SSH key with a passphrase needs ssh-add first.)
+"""
+
+
+def first_login(ip, cmd):
+    """Log in with the empty password that 'Login without password' accepts."""
+    if os.name == "nt":  # Windows' ssh can't be given the empty password by a script
+        if not sys.stdin.isatty():
+            sys.exit("This step needs a person at the keyboard. In a normal terminal window, run: python kindle.py install")
+        print("If it asks for a password, just press Enter.")
+        return subprocess.run([*args(ip), cmd]).returncode == 0
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+        f.write("#!/bin/sh\necho\n")
+    os.chmod(f.name, stat.S_IRWXU)
+    try:
+        env = {**os.environ, "SSH_ASKPASS": f.name, "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"}
+        return subprocess.run([*args(ip, "-o", "NumberOfPasswordPrompts=1"), cmd], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60).returncode == 0
+    finally:
+        os.remove(f.name)
+
+
+def pair():
+    """Put this computer's key on the Kindle, so later commands log in by themselves. True if it was needed."""
     home = os.path.join(os.path.expanduser("~"), ".ssh")
     key = next((os.path.join(home, n) for n in ("id_ed25519", "id_rsa") if os.path.exists(os.path.join(home, n + ".pub"))), None)
     if not key:
@@ -1193,19 +1664,123 @@ def setup():
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
     ip = find()
     if ssh(ip, "echo ok")[0] == 0:
-        print("This laptop can already log in. Nothing to do.")
-        return connect(False)
-    pub = open(key + ".pub").read().strip()
-    print("\nOn the Kindle, in KOReader > Network > SSH server:\n  1. stop the server\n  2. untick 'Login with key only', tick 'Login without password'\n"
-          "  3. start it again\n")
-    input("Press Enter here when that's done...")
-    print("If it asks for a password, just press Enter.")
-    line = pub.replace("'", "")
-    subprocess.run([*args(ip), f"mkdir -p {KO}/settings/SSH && echo '{line}' >> {KEYS}"])
-    if ssh(ip, "echo ok")[0]:
-        sys.exit("That didn't work. If your key has a passphrase, run ssh-add first. Otherwise check the three steps and try again.")
-    connect(False)
-    print("\nDone. Now switch the Kindle back to 'Login with key only'. Don't skip this.")
+        return False
+    with open(key + ".pub") as f:
+        line = f.read().strip().replace("'", "")
+    add = f"mkdir -p {KO}/settings/SSH && echo '{line}' >> {KEYS}"
+    show = os.name == "nt"  # there, a first try without these steps would only ask for a password nobody has
+    while show or not first_login(ip, add) or ssh(ip, "echo ok")[0]:
+        show = False
+        print(STEPS)
+        if not sys.stdin.isatty():
+            sys.exit("Do those steps on the Kindle, then run the same command again.")
+        input("Press Enter here when that's done (Ctrl+C to stop)...")
+    return True
+
+
+def download(url, sha, what):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "kindle.py"}), timeout=60) as r:
+            data = r.read()
+    except OSError as e:
+        sys.exit(f"Couldn't download {what}: {e}\nNothing was changed on the Kindle.")
+    if hashlib.sha256(data).hexdigest() != sha:
+        sys.exit(f"{what} isn't the file this was made for, so it wasn't used. Nothing was changed on the Kindle.")
+    return data
+
+
+def python_files():
+    """The Kindle's Python, without the parts we don't need."""
+    z = zipfile.ZipFile(io.BytesIO(download(PYTHON_ZIP, PYTHON_SHA, "Python for the Kindle")))
+    top, items = "kindle.koplugin/dist/", {}
+    for n in z.namelist():
+        if n.endswith("/") or not n.startswith(tuple(top + x for x in ("bin/", "lib/runtime/", "lib/external/", "lib/python3.11/"))):
+            continue
+        if re.search(r"/site-packages/(lxml|Crypto|pycryptodome|bs4|beautifulsoup4)", n):
+            continue
+        items["py/" + n[len(top):]] = z.read(n)
+    items["py/.done"] = b""
+    return items
+
+
+def timezone():
+    return time.strftime("%z").encode()
+
+
+def ours():
+    """Our files, by their place on the Kindle."""
+    items = {n if n in ("dash.sh", "2-kindle-dash.lua") else "server/" + n: t.encode() for n, t in FILES.items() if n != "music.py"}
+    return {**items, "tz": timezone()}
+
+
+def install_all():
+    paired = pair()
+    ip = connect(False)
+    if ssh(ip, f"[ -d {KO}/plugins ]")[0]:
+        sys.exit("Can't find KOReader on the Kindle. Install it first: type ;kpm install koreader in the Kindle's search bar.")
+    if ssh(ip, f"[ -f {PATCH} ] && [ -f {K}/server/server.py ]")[0] == 0:
+        print("It's already on this Kindle, so this updates it. Your settings stay.")
+        return update()
+    free = must(ip, "Checking space", "df -Pk /mnt/us | tail -n 1").decode().split()
+    if len(free) > 3 and free[3].isdigit() and int(free[3]) < 100 * 1024:
+        sys.exit("The Kindle needs 100 MB of free space. Delete something, then try again.")
+    old = ssh(ip, f"[ -d {PLUGIN} ]")[0] == 0
+    if old and not say("This Kindle already shows a dashboard from another device. This replaces it. Its tasks and settings stay on that device."):
+        sys.exit("Nothing was changed.")
+
+    print("Downloading (about 25 MB)...")
+    base = {n: download(BASE + n, sha, n) for n, sha in BASE_FILES.items()}
+    server = base.pop("server/server.py").decode()
+    if server.count(MAIN) != 1:
+        sys.exit("The dashboard's code looks different than expected. Nothing was changed.")
+    plugin = {n.rsplit("/", 1)[1]: base.pop(n) for n in list(base) if n.startswith("kindle/")}
+    _, out, _ = ssh(ip, f"cat {K}/server/config.json")
+    try:
+        cfg = json.loads(out)  # left by an attempt that didn't finish
+    except ValueError:
+        cfg = {}
+    cfg = {"port": 8787, "device_key": secrets.token_urlsafe(16), "studio_token": secrets.token_urlsafe(9),
+           "screens": ["music", "today", "calendar", "habits", "weather"], **cfg}
+    items = {**base, "server/server.py": server.replace(MAIN, FILES["music.py"] + "\n\n" + MAIN).encode(),
+             "server/config.json": json.dumps(cfg, indent=2).encode(), **ours()}
+    if ssh(ip, f"[ -f {K}/py/.done ]")[0]:
+        items.update(python_files())
+    print("Copying to the Kindle (a few minutes, keep its screen on)...")
+    must(ip, "Copying", f"mkdir -p {K} && cd {K} && tar -xf -", tar(items))
+    if not passes(ip):
+        sys.exit("\nThe test failed, so nothing was switched on. Your Kindle works as before.")
+
+    plugin["main.lua"] = plugin["main.lua"].replace(b"http://SERVER_URL_HERE", b"http://127.0.0.1:8787").replace(b"show_notifications = true,", b"show_notifications = false,")
+    plugin["apikey.txt"] = cfg["device_key"].encode() + b"\n"
+    plugin["server.txt"] = b"http://127.0.0.1:8787\n"
+    keep = f"[ -d {K}/old_plugin ] || cp -r {PLUGIN} {K}/old_plugin && " if old else ""
+    must(ip, "Switching it on", keep + f"cd {KO}/plugins && tar -xf - && mkdir -p {KO}/patches && cp {K}/2-kindle-dash.lua {PATCH}",
+         tar({"trmnl.koplugin/" + n: d for n, d in plugin.items()}))
+    print("\nInstalled.")
+    if option("--client-id") or sys.stdin.isatty():
+        print("\nNow Spotify. You need Premium and a free app of your own:\n"
+              "  1. Open https://developer.spotify.com/dashboard and choose Create app.\n"
+              f"  2. Redirect URI: {REDIRECT}   Tick Web API, then save.\n"
+              "  3. Copy the Client ID from the app's settings. You don't need the secret.")
+        try:
+            login(optional=True)
+        except SystemExit as e:  # the dashboard is in place, so still show the last steps
+            print(f"{e}\nEverything else is installed. Try again later with: python kindle.py login")
+    else:
+        print("Spotify is not connected yet. Run: python kindle.py login --client-id <id>")
+    print("\nOn the Kindle:\n  - KOReader > Exit > Restart KOReader. The dashboard opens by itself.")
+    if paired:
+        print("  - Network > SSH server: switch back to 'Login with key only'. Don't skip this.")
+
+
+def uninstall():
+    ip = connect()
+    if not say("This deletes the dashboard from the Kindle, with its tasks, settings and Spotify login. Your books aren't touched."):
+        sys.exit("Nothing was changed.")
+    must(ip, "Stopping", f"sh {K}/dash.sh stop; true")
+    must(ip, "Removing", f"if [ ! -f {PATCH} ]; then true; elif [ -d {K}/old_plugin ]; then rm -rf {PLUGIN} && cp -r {K}/old_plugin {PLUGIN}; "
+                         f"elif [ -f {K}/old_server.txt ]; then cp {K}/old_server.txt {PLUGIN}/server.txt; else rm -rf {PLUGIN}; fi; rm -rf {PATCH} {K}")
+    print("Removed. On the Kindle: KOReader > Exit > Restart KOReader.")
 
 
 def tar(items):
@@ -1213,7 +1788,7 @@ def tar(items):
     with tarfile.open(fileobj=buf, mode="w") as t:
         for name, data in items.items():
             info = tarfile.TarInfo(name)
-            info.size, info.mtime = len(data), int(time.time())
+            info.size, info.mtime, info.mode = len(data), int(time.time()), 0o755 if name.startswith("py/") else 0o644
             t.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
@@ -1248,7 +1823,7 @@ def install(ip, items, strict=False):
 
 def update():
     ip = connect()
-    install(ip, {n if n in ("dash.sh", "2-kindle-dash.lua") else "server/" + n: t.encode() for n, t in FILES.items()})
+    install(ip, ours())
     must(ip, "Updating KOReader's part", f"mkdir -p {KO}/patches && cp {K}/2-kindle-dash.lua {PATCH}")
     print("\nUpdated. On the Kindle: Exit > Restart KOReader.")
 
@@ -1364,14 +1939,16 @@ def studio():
         tunnel.terminate()
 
 
-def login():
+def login(optional=False):
     ip = connect()
     _, out, _ = ssh(ip, f"cat {K}/server/spotify.json")
     try:
         cid = json.loads(out).get("client_id", "")
     except ValueError:
         cid = ""
-    cid = cid or input("Spotify Client ID: ").strip()
+    cid = option("--client-id") or cid or input("Spotify Client ID" + (" (or Enter to skip for now)" if optional else "") + ": ").strip()
+    if optional and not cid:
+        return print("Skipped. Later, run: python kindle.py login")
     if not re.fullmatch(r"[0-9a-fA-F]{32}", cid):
         sys.exit("That isn't a Client ID. It's the 32 letters and numbers on your app's page.")
     verifier, state = secrets.token_urlsafe(64), secrets.token_urlsafe(16)
@@ -1434,17 +2011,17 @@ def log():
 
 
 if __name__ == "__main__":
-    jobs = {"setup": setup, "studio": studio, "update": update, "pull": pull, "preview": preview, "push": push, "login": login, "log": log}
+    jobs = {"install": install_all, "setup": install_all, "uninstall": uninstall, "studio": studio, "update": update, "pull": pull, "preview": preview, "push": push, "login": login, "log": log}
     job = jobs.get(sys.argv[1] if len(sys.argv) > 1 else "")
     if not job:
         sys.exit(__doc__)
+    if not shutil.which("ssh"):
+        sys.exit("ssh is missing. On Windows, add 'OpenSSH Client' under Settings > System > Optional features.")
     try:
         job()
     except KeyboardInterrupt:
         print("\nStopped.")
-    except FileNotFoundError as e:
-        if e.filename and "ssh" not in str(e.filename):
-            raise
-        sys.exit("Windows' SSH is missing. Add 'OpenSSH Client' under Settings > System > Optional features.")
+    except EOFError:
+        sys.exit("\nThis step needs a person at the keyboard. Run it in a normal terminal window.")
     except subprocess.TimeoutExpired:
         sys.exit("The Kindle stopped answering. Keep its screen awake and try again.")
