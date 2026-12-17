@@ -1,6 +1,6 @@
 # Instructions for AI agents
 
-Your job: install this dashboard on the user's Kindle. `kindle.py` does the work. You run it, and guide the user through the steps only they can do.
+Your job: install this Spotify remote on the user's Kindle. `kindle.py` does the work. You run it, and guide the user through the steps only they can do.
 
 ## Rules
 
@@ -49,7 +49,7 @@ Allow 10 minutes. It downloads about 25 MB, copies it, tests it on the Kindle an
 
 ## 4. Connect Spotify
 
-This needs Spotify Premium. The user can skip it, and everything except Music and the timer's "Pause Spotify" still works.
+This needs Spotify Premium. Without it the remote has nothing to show, so check that the user has it.
 
 1. The user opens https://developer.spotify.com/dashboard and chooses **Create app**. Any name works.
 2. Redirect URI, exactly: `http://127.0.0.1:8888/callback`
@@ -67,10 +67,10 @@ It worked if it prints `Logged in.`
 Ask the user to:
 
 1. Go to Network > SSH server and switch back to **Login with key only**. Don't let them skip this: until then, anyone on the Wi-Fi can log in.
-2. Choose Exit > Restart KOReader. The dashboard opens by itself.
-3. Play a song and tap **Music**.
+2. Choose Exit > Restart KOReader. The Music screen opens by itself.
+3. Play a song in Spotify on a phone or computer. The Kindle shows it.
 
-Then tell them about `python kindle.py studio` for screens, city, calendar and habits.
+Then tell them: tapping the top bar gives **Slow spin** and **Fast spin** for the record. `python kindle.py studio` adds optional screens, such as a calendar or weather.
 
 ## Later
 
